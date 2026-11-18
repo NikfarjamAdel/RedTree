@@ -13,6 +13,10 @@ For each RECEIPT with status 'categorised', in one transaction:
   - if the receipt has been reviewed, the latest review's values win and
     the expense is marked verified
   - insert the expense and set the receipt to 'done'
+  - a property-scope expense that no APPORTIONMENT_RULE shares to any
+    listing (e.g. the first one in a category without a rule) is not kept:
+    the receipt goes to review instead, where a rule can be added. Kept, it
+    would fail check 5 in 30_data_quality.sql and stop load_airbnb.py.
 
 If the same supplier invoice is already an expense, the database refuses the
 insert (UX_EXPENSE_supplier_invoice); the receipt then goes to 'needs_review'
@@ -160,6 +164,34 @@ def insert_expense(cur, expense):
     return cur.fetchone()[0]
 
 
+def is_shared(cur, expense_id):
+    """Whether the expense gets a share for some listing in some month: the
+    test of check 5 in 30_data_quality.sql, run before committing."""
+    cur.execute("SELECT TOP 1 1 FROM vw_expense_monthly WHERE expense_id = ?", expense_id)
+    return cur.fetchone() is not None
+
+
+def would_be_shared(cur, expense):
+    """is_shared for an expense not yet saved: it is inserted and checked as
+    main() does, then undone to a savepoint, so the rest of the transaction
+    (e.g. a rule just added) stays. None if the insert itself is refused
+    (e.g. a duplicate invoice), which main() reports in its own way."""
+    cur.execute("IF @@TRANCOUNT = 0 BEGIN TRANSACTION; SAVE TRANSACTION probe")
+    try:
+        return is_shared(cur, insert_expense(cur, expense))
+    except pyodbc.IntegrityError:
+        return None
+    finally:
+        cur.execute("ROLLBACK TRANSACTION probe")
+
+
+def no_rule_message(expense):
+    """Why a property-scope expense went to review, and what review offers."""
+    return (f"property scope, but no apportionment rule for '{expense['category']}' "
+            f"covers its date ({expense['expense_date']}): in review, add a rule, "
+            f"make it listing scope, or mark it not an expense")
+
+
 def set_status(cur, receipt_id, status):
     cur.execute("UPDATE RECEIPT SET status = ? WHERE receipt_id = ?", status, receipt_id)
 
@@ -196,6 +228,8 @@ def main():
                                         latest_review(cur, rid), types,
                                         listing_for(cur, receipt["recipient"]), properties)
                 expense_id = insert_expense(cur, expense)
+                if expense["scope"] == "property" and not is_shared(cur, expense_id):
+                    raise NeedsReview(no_rule_message(expense))   # rolled back
                 set_status(cur, rid, "done")
                 db.commit()                      # expense and status together
                 counts["done"] += 1
