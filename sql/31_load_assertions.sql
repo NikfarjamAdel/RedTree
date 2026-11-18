@@ -44,22 +44,32 @@ WHERE stg.stg_type = 'Reservation'
   AND NOT EXISTS (SELECT 1 FROM LISTING l WHERE l.airbnb_name = stg.stg_listing);
 GO
 
--- CHECK 3: Every reservation row in staging must have produced a booking.
+-- CHECK 3: Every real booking missing from the export must be cancelled.
 --
--- Catches any cause of rows going missing during the transform, not just
--- an unmatched listing. Counts must be equal.
-SELECT (SELECT COUNT(*) FROM STG_AIRBNB_EARNINGS WHERE stg_type = 'Reservation') AS staged,
-       (SELECT COUNT(*) FROM BOOKING WHERE booking_data_source = 'real')         AS loaded
-WHERE  (SELECT COUNT(*) FROM STG_AIRBNB_EARNINGS WHERE stg_type = 'Reservation')
-    <> (SELECT COUNT(*) FROM BOOKING WHERE booking_data_source = 'real');
+-- Each export lists every reservation to date (paid and upcoming) except
+-- cancelled ones, which Airbnb leaves out. A booking can be cancelled after
+-- it was loaded (53_apply_ical_changes.sql records it from the calendar),
+-- so it stays in BOOKING but is absent from later exports. Any other real
+-- booking absent from the export has gone missing for a reason worth a look.
+--
+-- This was once a count (staged reservations = real bookings), which every
+-- cancellation of an already-loaded booking broke. The other direction, a
+-- staged reservation that produced no booking, is CHECK 4.
+SELECT b.confirmation_code, b.check_in, b.check_out
+FROM BOOKING b
+WHERE b.booking_data_source = 'real'
+  AND NOT EXISTS (SELECT 1 FROM STG_AIRBNB_EARNINGS s
+                  WHERE s.stg_type = 'Reservation'
+                    AND s.stg_confirmation_code = b.confirmation_code)
+  AND NOT EXISTS (SELECT 1 FROM BOOKING_HISTORY h
+                  WHERE h.booking_id = b.booking_id AND h.action_type = 'cancelled');
 GO
 
 
 -- CHECK 4: Every staged reservation must have become a booking.
 --
--- Names the rows CHECK 3 counts. A row here means a reservation was
--- dropped, most likely because its Listing name in the CSV doesn't match
--- any LISTING.airbnb_name.
+-- A row here means a reservation was dropped, most likely because its
+-- Listing name in the CSV doesn't match any LISTING.airbnb_name.
 SELECT s.stg_confirmation_code, s.stg_listing
 FROM STG_AIRBNB_EARNINGS s
 WHERE s.stg_type = 'Reservation'
