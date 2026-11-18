@@ -10,6 +10,14 @@ those of AUDIT_THRESHOLD or more. Confirm marks one verified; a change
 removes the expense and sends its receipt back to 'categorised', so
 create_expenses.py rebuilds it with your values.
 
+A property-scope expense needs an apportionment rule for its category, in
+force in its months, or it can't be shared among the listings. Review
+checks this exactly as create_expenses.py will, and if no rule covers it
+(none for the category, or the expense predates them, e.g. preparation
+before listing) you decide: add a rule (saved with the decision, and
+printed for you to copy into config/property.json), make it listing scope,
+mark it not an expense, or skip the receipt.
+
 Runs against Azure, the system of record, unless 'local' is given.
 
 Usage:
@@ -18,16 +26,28 @@ Usage:
     python3 python/review_receipts.py [local] --audit-all
 Afterwards: python3 python/create_expenses.py azure
 """
+import json
 import sys
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from functools import partial
 
 import pyodbc
-from create_expenses import SUPPLIER_LIMIT, listing_for
+from create_expenses import (
+    REVIEW_FIELDS,
+    SUPPLIER_LIMIT,
+    NeedsReview,
+    build_expense,
+    expense_types,
+    latest_answer,
+    listing_for,
+    listing_properties,
+    would_be_shared,
+)
 from engine_setup import connect_db
 from open_receipts import open_receipt
 from receipt_rules import load_rules, resolve
+from setup_property import check as check_rules
 from validate_receipts import load_receipts
 
 AUDIT_THRESHOLD = Decimal("300.00")
@@ -49,10 +69,10 @@ SET_FIELD_MAP = {"transaction_date": "expense_date",
 # Input
 # ------------------------------------------------------------------
 def ask_choice(prompt, keys):
-    """One key from keys."""
+    """One key from keys (a string of one-letter keys, or a collection)."""
     while True:
         answer = input(prompt).strip().lower()
-        if answer in keys:
+        if answer in set(keys):          # not 'in keys': '' and 'ae' are in 'aenqs'
             return answer
         print(f"  choose one of: {', '.join(keys)}")
 
@@ -94,6 +114,14 @@ def parse_from(options, text):
 
 def parse_id(text):
     return int(text)
+
+
+def parse_rate(text):
+    """A share between 0 and 1 (0 = this listing gets none), at most four decimals."""
+    rate = Decimal(text)
+    if not 0 <= rate <= 1 or rate.as_tuple().exponent < -4:
+        raise ValueError("a share from 0 to 1 with at most four decimals, e.g. 0.4")
+    return rate
 
 
 # ------------------------------------------------------------------
@@ -254,15 +282,200 @@ def maybe_remember(cur, resolved, chosen, listing_id):
 
 
 # ------------------------------------------------------------------
+# Apportionment rules (callers commit)
+# ------------------------------------------------------------------
+class Cancelled(Exception):
+    """Enter on its own at a question that needs an answer: back to the menu."""
+
+
+def expense_as_built(cur, receipt, resolved, chosen, routed_listing, types, properties):
+    """The EXPENSE row create_expenses.py would build from this decision, or
+    None if it can't build one (it then sends the receipt back, saying why)."""
+    review = {field: chosen.get(field) for field in REVIEW_FIELDS}
+    try:
+        return build_expense(receipt, resolved, latest_answer(cur, receipt["receipt_id"]),
+                             review, types, routed_listing, properties)
+    except NeedsReview:
+        return None
+
+
+def category_rules(cur, property_id, category):
+    """[(listing, rate, valid_from, valid_to)]: the property's rules for the category."""
+    cur.execute("SELECT COALESCE(l.listing_key, l.listing_title), r.rate, r.valid_from, r.valid_to "
+                "FROM APPORTIONMENT_RULE r JOIN LISTING l ON l.listing_id = r.listing_id "
+                "WHERE l.property_id = ? AND r.category = ? ORDER BY r.valid_from, l.listing_id",
+                property_id, category)
+    return [tuple(row) for row in cur.fetchall()]
+
+
+def property_listings(cur, property_id):
+    """[(listing_id, name)] of the property: name is the config's listing key,
+    else the title."""
+    cur.execute("SELECT listing_id, COALESCE(listing_key, listing_title) FROM LISTING "
+                "WHERE property_id = ? ORDER BY listing_id", property_id)
+    return [(listing_id, name) for listing_id, name in cur.fetchall()]
+
+
+def first_rule_date(cur, property_id):
+    """Where the property's other rules start; with none, when its first
+    listing was listed."""
+    cur.execute("""
+        SELECT COALESCE(
+            (SELECT MIN(r.valid_from) FROM APPORTIONMENT_RULE r
+             JOIN LISTING l ON l.listing_id = r.listing_id WHERE l.property_id = ?),
+            (SELECT MIN(listed_from) FROM LISTING WHERE property_id = ?))
+    """, property_id, property_id)
+    return cur.fetchone()[0]
+
+
+def covering_rule_start(cur, listing_ids, category, day):
+    """Start of an existing rule for one of these listings in force on day, or None."""
+    placeholders = ", ".join("?" * len(listing_ids))
+    cur.execute(f"SELECT MIN(valid_from) FROM APPORTIONMENT_RULE "
+                f"WHERE listing_id IN ({placeholders}) AND category = ? "
+                f"AND valid_from <= ? AND (valid_to IS NULL OR valid_to > ?)",
+                *listing_ids, category, day, day)
+    return cur.fetchone()[0]
+
+
+def next_rule_start(cur, listing_id, category, day):
+    """Where the listing's next rule for the category starts after day (the
+    new rule ends there), or None."""
+    cur.execute("SELECT MIN(valid_from) FROM APPORTIONMENT_RULE "
+                "WHERE listing_id = ? AND category = ? AND valid_from > ?",
+                listing_id, category, day)
+    return cur.fetchone()[0]
+
+
+def ask_required(label, parse):
+    """Like ask_value, but with nothing to keep: Enter on its own cancels."""
+    while True:
+        text = input(f"  {label}: ").strip()
+        if not text:
+            raise Cancelled
+        try:
+            return parse(text)
+        except (ValueError, InvalidOperation) as e:
+            print(f"    not valid: {e}")
+
+
+def ask_rule(cur, listings, category, start):
+    """The new rule, asked for: each listing's share, from when, and why.
+    Returns one row per listing with a share above 0, ending where that
+    listing's next rule for the category starts. Raises Cancelled."""
+    print(f"  New rule: each listing's share of a whole-property '{category}' expense "
+          f"(Enter on its own cancels).")
+    while True:
+        rates = [(listing_id, name, ask_required(f"share for {name} (0 to 1, e.g. 0.4)", parse_rate))
+                 for listing_id, name in listings]
+        if 0 < sum(rate for _, _, rate in rates) <= 1:
+            break
+        print("    the shares must add up to more than 0 and at most 1")
+    rates = [(listing_id, name, rate) for listing_id, name, rate in rates if rate > 0]
+    while True:
+        valid_from = ask_value("valid from (YYYY-MM-DD)", start, parse_date)
+        clash = covering_rule_start(cur, [listing_id for listing_id, _, _ in rates],
+                                    category, valid_from)
+        if clash is None:
+            break
+        print(f"    a '{category}' rule from {clash} already covers that date: choose an earlier one")
+    basis = ask_value("basis, why this share (blank = none)", None, partial(parse_text, 200))
+    return [{"listing_id": listing_id, "listing": name, "category": category, "rate": rate,
+             "valid_from": valid_from,
+             "valid_to": next_rule_start(cur, listing_id, category, valid_from),
+             "basis": basis}
+            for listing_id, name, rate in rates]
+
+
+def save_rule(cur, rows):
+    """Insert the rule; refuse it (RuntimeError) if it overlaps another or
+    takes a property's shares above 100%, the checks setup_property.py makes."""
+    for r in rows:
+        cur.execute("INSERT INTO APPORTIONMENT_RULE "
+                    "(listing_id, category, rate, valid_from, valid_to, basis) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    r["listing_id"], r["category"], r["rate"], r["valid_from"],
+                    r["valid_to"], r["basis"])
+    check_rules(cur)
+
+
+def config_entries(rows):
+    """The rule as config/property.json 'apportionment' entries."""
+    entries = []
+    for r in rows:
+        entry = {"listing": r["listing"], "category": r["category"], "rate": float(r["rate"]),
+                 "valid_from": r["valid_from"].isoformat()}
+        if r["valid_to"]:
+            entry["valid_to"] = r["valid_to"].isoformat()
+        if r["basis"]:
+            entry["basis"] = r["basis"]
+        entries.append(entry)
+    return entries
+
+
+def report_rule(rows):
+    """After the rule is committed: the entries to copy into the config."""
+    if rows:
+        print('  Rule saved. Add it to config/property.json as well, under "apportionment":')
+        for entry in config_entries(rows):
+            print(f"    {json.dumps(entry)},")
+
+
+def settle_rule(cur, chosen, expense):
+    """Make sure a property-scope expense will be shared among the listings,
+    asking the same question create_expenses.py does (would_be_shared). If
+    not, the reviewer decides: add a rule, make it listing scope, mark it not
+    an expense, or skip the receipt.
+
+    expense: from expense_as_built(); None leaves it to create_expenses.py.
+    Returns (action, decision, rule rows added, not yet committed); action is
+    'expense', 'not_expense' or 'skip'."""
+    if expense is None or expense["scope"] != "property" or would_be_shared(cur, expense) is not False:
+        return "expense", chosen, []
+    category, when, property_id = expense["category"], expense["expense_date"], expense["property_id"]
+    rules = category_rules(cur, property_id, category)
+    if rules:
+        print(f"The '{category}' rules at this property don't cover this expense ({when}):")
+        for name, rate, valid_from, valid_to in rules:
+            print(f"  {name}: {rate} from {valid_from}" + (f" to {valid_to}" if valid_to else ""))
+    else:
+        print(f"No apportionment rule for '{category}' at this property, "
+              f"so the listings' shares of it are unknown.")
+    while True:
+        choice = ask_choice("  [a]dd a rule  [l]isting scope instead  [n]ot an expense  "
+                            "[s]kip this receipt: ", "alns")
+        if choice == "s":
+            return "skip", chosen, []
+        if choice == "n":
+            return "not_expense", chosen, []
+        if choice == "l":
+            return "expense", {**chosen, "scope": "listing"}, []
+        # Suggested start: the month of the expense, or earlier if other rules are
+        start = min(first_rule_date(cur, property_id), when.replace(day=1))
+        try:
+            rows = ask_rule(cur, property_listings(cur, property_id), category, start)
+        except Cancelled:
+            print("  no rule added")
+            continue
+        save_rule(cur, rows)
+        if would_be_shared(cur, expense) is False:
+            raise RuntimeError(f"Not saved: the new rule doesn't cover this expense's months "
+                               f"({when}); start it earlier")
+        return "expense", chosen, rows
+
+
+# ------------------------------------------------------------------
 # Modes
 # ------------------------------------------------------------------
 def review_queue(db, cur, categories, rules):
     todo = [r for r in load_receipts(cur) if r["status"] == "needs_review"]
     print(f"{len(todo)} receipts to review")
+    types, properties = expense_types(cur), listing_properties(cur)
 
     for receipt in todo:
         rid = receipt["receipt_id"]
         resolved = resolve(receipt, rules)
+        routed = listing_for(cur, receipt["recipient"])
         answers = model_answers(cur, rid)
         values = proposal(receipt, resolved, answers)
         show(receipt, resolved, values, open_issue_rows(cur, rid), answers)
@@ -277,16 +490,26 @@ def review_queue(db, cur, categories, rules):
         if choice == "s":
             continue
 
+        new_rule = []
         try:
-            if choice == "a":
-                record_review(cur, rid, "expense", values, note="accepted as shown")
-                resolve_issues(cur, rid, "review: accepted")
-                set_status(cur, rid, "categorised")
-                chosen = values
-            elif choice == "e":
-                chosen = edit(values, categories)
-                record_review(cur, rid, "expense", chosen, note="expense with changes")
-                resolve_issues(cur, rid, "review: expense with changes")
+            if choice in ("a", "e"):
+                chosen = values if choice == "a" else edit(values, categories)
+                action, chosen, new_rule = settle_rule(
+                    cur, chosen,
+                    expense_as_built(cur, receipt, resolved, chosen, routed, types, properties))
+                if action == "skip":
+                    db.rollback()
+                    print("  skipped")
+                    continue
+                if action == "not_expense":
+                    choice = "n"
+            if choice in ("a", "e"):
+                if choice == "a" and chosen == values:
+                    record_review(cur, rid, "expense", chosen, note="accepted as shown")
+                    resolve_issues(cur, rid, "review: accepted")
+                else:
+                    record_review(cur, rid, "expense", chosen, note="expense with changes")
+                    resolve_issues(cur, rid, "review: expense with changes")
                 set_status(cur, rid, "categorised")
             else:
                 reason, duplicate_of, note = ask_not_expense()
@@ -297,23 +520,29 @@ def review_queue(db, cur, categories, rules):
                 chosen = None
             db.commit()
             print("  saved")
+            report_rule(new_rule)
         except pyodbc.Error as e:
             db.rollback()
             print(f"  NOT saved: {e}")
             continue
+        except RuntimeError as e:                # the new rule failed its checks
+            db.rollback()
+            print(f"  {e}")
+            continue
 
         if chosen is not None and (choice == "e" or chosen["supplier"] != values["supplier"]):
             try:
-                maybe_remember(cur, resolved, chosen, listing_for(cur, receipt["recipient"]))
+                maybe_remember(cur, resolved, chosen, routed)
                 db.commit()
             except pyodbc.Error as e:
                 db.rollback()
                 print(f"  rule NOT saved: {e}")
 
 
-def review_audit(db, cur, categories, show_all, expense_ids=None):
+def review_audit(db, cur, categories, rules, show_all, expense_ids=None):
     """Audit pipeline expenses: the given IDs (whatever their state), or else
     unverified ones of AUDIT_THRESHOLD or more (all unverified with show_all)."""
+    types, properties = expense_types(cur), listing_properties(cur)
     columns_sql = ("expense_id, receipt_id, expense_date, expense_amount, supplier, "
                    "category, scope, expense_type, booking_id")
     if expense_ids:
@@ -358,17 +587,30 @@ def review_audit(db, cur, categories, show_all, expense_ids=None):
         if choice == "s":
             continue
 
+        new_rule = []
         try:
             if choice == "c":
                 cur.execute("UPDATE EXPENSE SET verified_by_user = 1 WHERE expense_id = ?",
                             expense["expense_id"])
                 record_review(cur, rid, "expense", values, note="audit: confirmed")
             elif choice == "e":
-                chosen = edit(values, categories)
-                record_review(cur, rid, "expense", chosen, note="audit: changed")
+                # Removed first: settle_rule's check would meet it as a duplicate invoice
                 cur.execute("DELETE FROM EXPENSE WHERE expense_id = ?", expense["expense_id"])
-                set_status(cur, rid, "categorised")
-            else:
+                chosen = edit(values, categories)
+                action, chosen, new_rule = settle_rule(
+                    cur, chosen,
+                    expense_as_built(cur, receipt, resolve(receipt, rules), chosen,
+                                     listing_for(cur, receipt["recipient"]), types, properties))
+                if action == "skip":
+                    db.rollback()                    # the expense stays as it was
+                    print("  skipped")
+                    continue
+                if action == "not_expense":
+                    choice = "n"
+                else:
+                    record_review(cur, rid, "expense", chosen, note="audit: changed")
+                    set_status(cur, rid, "categorised")
+            if choice == "n":
                 reason, duplicate_of, note = ask_not_expense()
                 record_review(cur, rid, "not_expense", reason=reason,
                               duplicate_of=duplicate_of, note=note)
@@ -376,9 +618,13 @@ def review_audit(db, cur, categories, show_all, expense_ids=None):
                 set_status(cur, rid, "not_expense")
             db.commit()
             print("  saved")
+            report_rule(new_rule)
         except pyodbc.Error as e:
             db.rollback()
             print(f"  NOT saved: {e}")
+        except RuntimeError as e:                # the new rule failed its checks
+            db.rollback()
+            print(f"  {e}")
 
 
 def main():
@@ -393,7 +639,7 @@ def main():
         cur.execute("SELECT category_code FROM CATEGORY ORDER BY category_code")
         categories = [row[0] for row in cur.fetchall()]
         if expense_ids or "--audit" in args or "--audit-all" in args:
-            review_audit(db, cur, categories, show_all="--audit-all" in args,
+            review_audit(db, cur, categories, load_rules(cur), show_all="--audit-all" in args,
                          expense_ids=expense_ids)
         else:
             review_queue(db, cur, categories, load_rules(cur))
