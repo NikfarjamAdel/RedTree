@@ -66,10 +66,18 @@ WHERE NOT EXISTS (SELECT 1 FROM PAYOUT p WHERE p.booking_id = b.booking_id);
 GO
 -- STEP 3b: Booking history for real bookings.
 --
--- The earnings export carries no status events, so these are inferred:
--- every loaded booking was confirmed when booked, and is completed once
--- its check-out date has passed. Cancellations are absent from the export
--- entirely and are not inferred here. Idempotent on (booking, action).
+-- The earnings export carries no dated status events, so these are
+-- inferred: every loaded booking was confirmed when booked, and is
+-- completed once its check-out date has passed (54_sync_bookings.sql).
+-- Cancellations come only from the calendar (53_apply_ical_changes.sql),
+-- which sees them the next day. Idempotent on (booking, action).
+--
+-- The export's Booking status (December 2026 on) is staged but never
+-- changes data: it is a cross-check in 31_load_assertions.sql that the
+-- calendar caught every cancellation. It can't be used directly: a guest
+-- who leaves early cancels the remaining nights, so 'Cancelled by guest'
+-- can mark a stay that happened, while a 'cancelled' event here means the
+-- stay never did (54_sync_bookings.sql removes all its nights).
 
 INSERT INTO BOOKING_HISTORY (booking_id, action_type, action_date, reason)
 SELECT b.booking_id, 'confirmed', b.booked_on, 'Inferred from earnings export'
@@ -80,3 +88,36 @@ WHERE b.booking_data_source = 'real'
 
 
 GO
+-- STEP 3c: Guest counts, from exports from December 2026.
+--
+-- For new and existing bookings alike: each export lists every reservation
+-- to date, so the first one with guest counts fills in the history, and a
+-- later one updates a booking whose party changed. The newest export in
+-- the load wins. Infants are stored but, as on Airbnb, not counted as guests.
+-- NULLIF: an empty CSV value would otherwise cast to 0.
+
+WITH staged AS (
+    SELECT stg_confirmation_code                                AS code,
+           TRY_CAST(NULLIF(stg_adults,   '') AS INT)            AS adults,
+           TRY_CAST(NULLIF(stg_children, '') AS INT)            AS children,
+           TRY_CAST(NULLIF(stg_infants,  '') AS INT)            AS infants,
+           ROW_NUMBER() OVER (
+               PARTITION BY stg_confirmation_code
+               ORDER BY TRY_CONVERT(DATE, LEFT(RIGHT(stg_source_file, 14), 10)) DESC,
+                        stg_id DESC)                            AS rn
+    FROM STG_AIRBNB_EARNINGS
+    WHERE stg_type = 'Reservation'
+      AND NULLIF(stg_adults, '') IS NOT NULL
+)
+UPDATE b
+SET adults           = s.adults,
+    children         = s.children,
+    infants          = s.infants,
+    number_of_guests = s.adults + ISNULL(s.children, 0)
+FROM BOOKING b
+JOIN staged s ON s.code = b.confirmation_code AND s.rn = 1
+WHERE b.booking_data_source = 'real'
+  AND (   b.adults IS NULL
+       OR b.adults <> s.adults
+       OR ISNULL(b.children, -1) <> ISNULL(s.children, -1)
+       OR ISNULL(b.infants,  -1) <> ISNULL(s.infants,  -1));

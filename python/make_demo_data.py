@@ -3,7 +3,9 @@ from a fixed seed, so every build produces exactly the same data.
 
   bookings       Airbnb earnings exports (CSV), one per month, in the real
                  export's columns, for load_airbnb.py --from-dir to load
-                 through the real pipeline
+                 through the real pipeline. Like the real history, the
+                 earlier ones are in the older format and the later ones add
+                 Booking status and guest counts (NEW_FORMAT_FROM)
   expenses       manual expenses, inserted directly (every category)
   loan interest  one LOAN_INTEREST row a month for the example loan
 
@@ -52,14 +54,31 @@ CLEANING_FEE = Decimal("65.00")              # charged to the guest
 SERVICE_FEE_SHARE = Decimal("0.10")          # Airbnb's fee, share of gross
 MONTHLY_INTEREST = Decimal(3010)             # a typical month's loan interest
 
-# The real export's columns, in order (load_airbnb.COLUMNS)
-EXPORT_COLUMNS = [
+# The real export's columns, in order. The older format has no Booking
+# status or guest counts; the newer one is load_airbnb.COLUMNS (downloaded
+# with Contact unticked). Exports dated from NEW_FORMAT_FROM use the newer.
+OLD_EXPORT_COLUMNS = [
     "Date", "Arriving by date", "Type", "Confirmation Code", "Booking date",
     "Start date", "End date", "Nights", "Guest", "Listing", "Details",
     "Reference code", "Currency", "Amount", "Paid out", "Service fee",
     "Fast pay fee", "Cleaning fee", "Gross earnings", "Airbnb remitted tax",
     "Earnings year",
 ]
+NEW_EXPORT_COLUMNS = [
+    "Date", "Arriving by date", "Type", "Confirmation Code", "Booking status",
+    "Booking date", "Start date", "End date", "Nights", "Guest",
+    "Adults", "Children", "Infants", "Listing", "Details",
+    "Reference code", "Currency", "Amount", "Paid out", "Service fee",
+    "Fast pay fee", "Cleaning fee", "Gross earnings", "Airbnb remitted tax",
+    "Earnings year",
+]
+NEW_FORMAT_FROM = date(2025, 12, 1)
+
+# Party sizes, from their own seed so they don't move the bookings' draws
+# (the example config corrects one generated booking by its code)
+ADULTS = [(1, 0.30), (2, 0.60), (3, 0.10)]
+CHILDREN = [(0, 0.85), (1, 0.15)]
+INFANTS = [(0, 0.92), (1, 0.08)]
 
 FIRST_NAMES = ["Ava", "Bodhi", "Clementine", "Dashiell", "Elowen", "Fergus",
                "Ginevra", "Hamish", "Imogen", "Jasper", "Kirra", "Lachlan",
@@ -110,6 +129,9 @@ class Booking:
     payout_date: date
     arriving_by: date
     reference: str
+    adults: int = 2
+    children: int = 0
+    infants: int = 0
 
     @property
     def nights(self):
@@ -187,12 +209,23 @@ def make_bookings(seed=SEED):
         ))
         sold.update(check_in + timedelta(days=i) for i in range((check_out - check_in).days))
         cursor = check_out
+
+    party = random.Random(f"{seed}-party")
+    for b in bookings:
+        b.adults = weighted(party, ADULTS)
+        b.children = weighted(party, CHILDREN)
+        b.infants = weighted(party, INFANTS)
     return bookings
 
 
-def export_rows(booking, listing_name):
-    """The two rows Airbnb writes per paid booking: the payout, then the reservation."""
-    empty = dict.fromkeys(EXPORT_COLUMNS, "")
+def export_rows(booking, listing_name, export_date):
+    """The two rows Airbnb writes per paid booking: the payout, then the reservation.
+
+    In the newer format the reservation also carries its status on the
+    export's date (a stay that crosses it is still in progress) and the
+    party's size."""
+    new_format = export_date >= NEW_FORMAT_FROM
+    empty = dict.fromkeys(NEW_EXPORT_COLUMNS if new_format else OLD_EXPORT_COLUMNS, "")
     payout = {**empty,
               "Date": mdy(booking.payout_date), "Arriving by date": mdy(booking.arriving_by),
               "Type": "Payout", "Details": "Transfer to Demo Bank, Account 0000 (AUD)",
@@ -207,6 +240,12 @@ def export_rows(booking, listing_name):
                    "Amount": f"{booking.amount:.2f}", "Service fee": f"{booking.service_fee:.2f}",
                    "Cleaning fee": f"{CLEANING_FEE:.2f}", "Gross earnings": f"{booking.gross:.2f}",
                    "Airbnb remitted tax": "0.00", "Earnings year": str(booking.payout_date.year)}
+    if new_format:
+        reservation.update({
+            "Booking status": ("Past guest" if booking.check_out <= export_date
+                               else "Currently hosting"),
+            "Adults": str(booking.adults), "Children": str(booking.children),
+            "Infants": str(booking.infants)})
     return [payout, reservation]
 
 
@@ -219,11 +258,12 @@ def make_exports(bookings, listing_name):
     exports = {}
     for (year, month), month_bookings in sorted(by_month.items()):
         export_date = date(year + month // 12, month % 12 + 1, 1)
+        columns = NEW_EXPORT_COLUMNS if export_date >= NEW_FORMAT_FROM else OLD_EXPORT_COLUMNS
         out = io.StringIO()
-        writer = csv.DictWriter(out, fieldnames=EXPORT_COLUMNS, lineterminator="\n")
+        writer = csv.DictWriter(out, fieldnames=columns, lineterminator="\n")
         writer.writeheader()
         for b in sorted(month_bookings, key=lambda b: (b.payout_date, b.code), reverse=True):
-            writer.writerows(export_rows(b, listing_name))
+            writer.writerows(export_rows(b, listing_name, export_date))
         exports[f"airbnb_{export_date.isoformat()}.csv"] = out.getvalue()
     return exports
 

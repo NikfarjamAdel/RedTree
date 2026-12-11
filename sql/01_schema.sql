@@ -290,7 +290,10 @@ CREATE TABLE BOOKING (
     booked_on DATETIME NOT NULL,
     check_in DATE NOT NULL,
     check_out DATE NOT NULL,
-    number_of_guests INT NULL,              -- not in the Airbnb exports
+    number_of_guests INT NULL,              -- adults + children, as Airbnb counts guests
+    adults INT NULL,                        -- guest counts: in exports from December 2026;
+    children INT NULL,                      -- NULL for bookings no such export has listed
+    infants INT NULL,                       -- not counted in number_of_guests
     nightly_rate DECIMAL(8,2) NOT NULL,
     cleaning_fee DECIMAL(8,2) NOT NULL,
     source NVARCHAR(20) NOT NULL,
@@ -299,6 +302,12 @@ CREATE TABLE BOOKING (
     CONSTRAINT fk_booking_listing_id FOREIGN KEY(listing_id) REFERENCES LISTING(listing_id),
     CONSTRAINT ck_booking_dates CHECK(check_out > check_in AND check_in >= CAST(booked_on AS DATE)),
     CONSTRAINT ck_number_of_guests CHECK(number_of_guests > 0),
+    CONSTRAINT CK_BOOKING_adults   CHECK (adults >= 1),
+    CONSTRAINT CK_BOOKING_children CHECK (children >= 0),
+    CONSTRAINT CK_BOOKING_infants  CHECK (infants >= 0),
+    -- with a breakdown, the total must agree with it
+    CONSTRAINT CK_BOOKING_guest_total CHECK (
+        adults IS NULL OR number_of_guests = adults + ISNULL(children, 0)),
     CONSTRAINT ck_booking_source CHECK (source IN ('airbnb','direct','stayz','booking_com','other')),
     CONSTRAINT ck_booking_data_source CHECK (booking_data_source IN ('real','generated'))
 );

@@ -12,6 +12,9 @@ from make_demo_data import (
     CLEANING_FEE,
     END,
     EXAMPLE_CONFIG,
+    NEW_EXPORT_COLUMNS,
+    NEW_FORMAT_FROM,
+    OLD_EXPORT_COLUMNS,
     START,
     make_bookings,
     make_expenses,
@@ -58,12 +61,20 @@ def test_confirmation_codes_are_unique_and_marked_as_demo():
     assert all(c.startswith("HMDEMO") and len(c) == 10 for c in codes)
 
 
+def export_date_of(name):
+    return date.fromisoformat(PATTERNS["paid"].match(name).group(1))
+
+
 def test_exports_look_like_airbnb_earnings_exports():
     exports = make_exports(make_bookings(), LISTING)
     for name, text in exports.items():
         assert PATTERNS["paid"].match(name)
         header = next(csv.reader(io.StringIO(text)))
-        assert header == list(COLUMNS)
+        if export_date_of(name) >= NEW_FORMAT_FROM:
+            assert header == NEW_EXPORT_COLUMNS == list(COLUMNS)   # Contact unticked
+        else:
+            assert header == OLD_EXPORT_COLUMNS
+            assert set(header) < set(COLUMNS)                       # the loader takes both
     rows = [r for text in exports.values() for r in parse(text)]
     assert {r["Type"] for r in rows} == {"Payout", "Reservation"}
     assert sum(r["Type"] == "Reservation" for r in rows) == len(make_bookings())
@@ -95,9 +106,50 @@ def test_export_amounts_match_the_transform():
             assert mdy(reservation["Booking date"]) <= mdy(reservation["Start date"])
 
 
+def test_both_export_formats_are_in_the_demo_year():
+    dates = [export_date_of(name) for name in make_exports(make_bookings(), LISTING)]
+    assert any(d < NEW_FORMAT_FROM for d in dates)
+    assert any(d >= NEW_FORMAT_FROM for d in dates)
+
+
+def test_newer_exports_carry_status_and_guest_counts():
+    """What 50_transform.sql and checks 6 to 9 in 31_load_assertions.sql read:
+    a live status (no demo booking is cancelled, as the demo has no calendar
+    to catch it) and counts that satisfy BOOKING's constraints."""
+    by_code = {b.code: b for b in make_bookings()}
+    statuses = set()
+    for name, text in make_exports(list(by_code.values()), LISTING).items():
+        if export_date_of(name) < NEW_FORMAT_FROM:
+            continue
+        for row in parse(text):
+            if row["Type"] != "Reservation":
+                assert row["Booking status"] == row["Adults"] == ""
+                continue
+            booking = by_code[row["Confirmation Code"]]
+            expected = ("Past guest" if booking.check_out <= export_date_of(name)
+                        else "Currently hosting")
+            assert row["Booking status"] == expected
+            statuses.add(row["Booking status"])
+            adults, children, infants = (int(row[c]) for c in ("Adults", "Children", "Infants"))
+            assert (adults, children, infants) == (booking.adults, booking.children,
+                                                   booking.infants)
+            assert adults >= 1 and children >= 0 and infants >= 0
+    assert "Past guest" in statuses
+
+
+def test_party_sizes_vary_and_leave_the_bookings_unchanged():
+    """Party sizes come from their own seed: the bookings' codes and dates
+    (which the example config's correction relies on) don't depend on them."""
+    bookings = make_bookings()
+    assert len({(b.adults, b.children, b.infants) for b in bookings}) > 1
+    assert all(1 <= b.adults <= 3 and b.children in (0, 1) and b.infants in (0, 1)
+               for b in bookings)
+    assert "HMDEMO9DKW" in {b.code for b in bookings}
+
+
 def test_each_payout_is_in_the_export_after_its_month():
     for name, text in make_exports(make_bookings(), LISTING).items():
-        export_date = date.fromisoformat(PATTERNS["paid"].match(name).group(1))
+        export_date = export_date_of(name)
         for row in parse(text):
             paid = mdy(row["Date"])
             assert paid < export_date
