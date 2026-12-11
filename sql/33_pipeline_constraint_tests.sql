@@ -2,7 +2,7 @@
 --
 -- Negative and positive tests for the pipeline's constraints (email,
 -- receipts, validation, rules, categorisation, review, expenses,
--- properties). Each test is valid in every respect except the one thing
+-- properties, booking guest counts). Each test is valid in every respect except the one thing
 -- under test, and passes only if the error names the expected constraint.
 -- Positive tests (expected = NULL) must succeed.
 --
@@ -30,7 +30,7 @@ DECLARE @tests TABLE (n INT IDENTITY(1,1), test NVARCHAR(100),
 DECLARE @listing INT = (SELECT TOP 1 listing_id FROM LISTING WHERE default_for_receipts = 1);
 DECLARE @property INT = (SELECT property_id FROM LISTING WHERE listing_id = @listing);
 DECLARE @mid NVARCHAR(100) = N'<negative-test-' + CONVERT(NVARCHAR(36), NEWID()) + N'@redtree>';
-DECLARE @email INT, @receipt INT, @other_property INT;
+DECLARE @email INT, @receipt INT, @other_property INT, @guest INT;
 
 IF @listing IS NULL
     THROW 50001, 'No default listing: load a property with setup_property.py first.', 1;
@@ -51,6 +51,9 @@ SET @receipt = SCOPE_IDENTITY();
 INSERT INTO PROPERTY (property_key, property_name)
 VALUES (N'test-' + LEFT(CONVERT(NVARCHAR(36), NEWID()), 8), N'Test property');
 SET @other_property = SCOPE_IDENTITY();
+
+INSERT INTO GUEST (display_name) VALUES (N'Constraint test guest');
+SET @guest = SCOPE_IDENTITY();
 
 INSERT INTO @tests (test, expected, stmt) VALUES
 -- EMAIL_RAW
@@ -196,7 +199,50 @@ INSERT INTO @tests (test, expected, stmt) VALUES
    VALUES (N''neg_test'', N''test'', N''sometimes'')'),
 (N'apportionment for an unknown category', N'FK_APPORTIONMENT_RULE_CATEGORY',
  N'INSERT INTO APPORTIONMENT_RULE (listing_id, category, rate, valid_from, basis)
-   VALUES (@listing, N''utilities'', 0.50, ''2030-01-01'', N''test'')');
+   VALUES (@listing, N''utilities'', 0.50, ''2030-01-01'', N''test'')'),
+
+-- BOOKING guest counts. Each booking is valid except for the one count
+-- under test; a new code each time, so no test trips the unique key.
+(N'no adults on a booking', N'CK_BOOKING_adults',
+ N'INSERT INTO BOOKING (confirmation_code, guest_id, listing_id, booked_on, check_in, check_out,
+                        nightly_rate, cleaning_fee, source, booking_data_source,
+                        number_of_guests, adults, children, infants)
+   VALUES (N''NT'' + LEFT(REPLACE(CONVERT(NVARCHAR(36), NEWID()), N''-'', N''''), 12), @guest, @listing,
+           ''2030-01-01'', ''2030-02-01'', ''2030-02-03'', 100, 50, N''airbnb'', N''real'',
+           1, 0, 1, 0)'),
+(N'negative children', N'CK_BOOKING_children',
+ N'INSERT INTO BOOKING (confirmation_code, guest_id, listing_id, booked_on, check_in, check_out,
+                        nightly_rate, cleaning_fee, source, booking_data_source,
+                        number_of_guests, adults, children, infants)
+   VALUES (N''NT'' + LEFT(REPLACE(CONVERT(NVARCHAR(36), NEWID()), N''-'', N''''), 12), @guest, @listing,
+           ''2030-01-01'', ''2030-02-01'', ''2030-02-03'', 100, 50, N''airbnb'', N''real'',
+           1, 2, -1, 0)'),
+(N'negative infants', N'CK_BOOKING_infants',
+ N'INSERT INTO BOOKING (confirmation_code, guest_id, listing_id, booked_on, check_in, check_out,
+                        nightly_rate, cleaning_fee, source, booking_data_source,
+                        number_of_guests, adults, children, infants)
+   VALUES (N''NT'' + LEFT(REPLACE(CONVERT(NVARCHAR(36), NEWID()), N''-'', N''''), 12), @guest, @listing,
+           ''2030-01-01'', ''2030-02-01'', ''2030-02-03'', 100, 50, N''airbnb'', N''real'',
+           2, 2, 0, -1)'),
+(N'guest total not adults + children', N'CK_BOOKING_guest_total',
+ N'INSERT INTO BOOKING (confirmation_code, guest_id, listing_id, booked_on, check_in, check_out,
+                        nightly_rate, cleaning_fee, source, booking_data_source,
+                        number_of_guests, adults, children, infants)
+   VALUES (N''NT'' + LEFT(REPLACE(CONVERT(NVARCHAR(36), NEWID()), N''-'', N''''), 12), @guest, @listing,
+           ''2030-01-01'', ''2030-02-01'', ''2030-02-03'', 100, 50, N''airbnb'', N''real'',
+           2, 2, 1, 0)'),
+(N'counts that add up are allowed (infants not counted)', NULL,
+ N'INSERT INTO BOOKING (confirmation_code, guest_id, listing_id, booked_on, check_in, check_out,
+                        nightly_rate, cleaning_fee, source, booking_data_source,
+                        number_of_guests, adults, children, infants)
+   VALUES (N''NT'' + LEFT(REPLACE(CONVERT(NVARCHAR(36), NEWID()), N''-'', N''''), 12), @guest, @listing,
+           ''2030-01-01'', ''2030-02-01'', ''2030-02-03'', 100, 50, N''airbnb'', N''real'',
+           3, 2, 1, 1)'),
+(N'a booking without guest counts is allowed', NULL,
+ N'INSERT INTO BOOKING (confirmation_code, guest_id, listing_id, booked_on, check_in, check_out,
+                        nightly_rate, cleaning_fee, source, booking_data_source)
+   VALUES (N''NT'' + LEFT(REPLACE(CONVERT(NVARCHAR(36), NEWID()), N''-'', N''''), 12), @guest, @listing,
+           ''2030-01-01'', ''2030-02-01'', ''2030-02-03'', 100, 50, N''airbnb'', N''real'')');
 
 -- Run each test
 DECLARE @n INT = 1, @last INT = (SELECT MAX(n) FROM @tests);
@@ -208,8 +254,8 @@ BEGIN
     BEGIN TRY
         EXEC sp_executesql @stmt,
              N'@email INT, @receipt INT, @listing INT, @property INT,
-               @other_property INT, @mid NVARCHAR(100)',
-             @email, @receipt, @listing, @property, @other_property, @mid;
+               @other_property INT, @mid NVARCHAR(100), @guest INT',
+             @email, @receipt, @listing, @property, @other_property, @mid, @guest;
         INSERT @results VALUES (@n, @test, ISNULL(@expected, N'(must succeed)'),
                CASE WHEN @expected IS NULL THEN N'PASS' ELSE N'FAIL' END,
                CASE WHEN @expected IS NULL THEN NULL ELSE N'insert succeeded' END);

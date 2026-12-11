@@ -43,16 +43,23 @@ PATTERNS = {
     "upcoming": re.compile(r"^airbnb_upcoming_(\d{4}-\d{2}-\d{2})\.csv$"),
 }
 
+# Export column -> staging column, in the export's order (December 2026
+# format). Files from before then lack Booking status, Adults, Children
+# and Infants; those stay NULL, as do the columns the upcoming export lacks.
 COLUMNS = {
     'Date': 'stg_date',
     'Arriving by date': 'stg_arrived_by_date',
     'Type': 'stg_type',
     'Confirmation Code': 'stg_confirmation_code',
+    'Booking status': 'stg_booking_status',
     'Booking date': 'stg_booking_date',
     'Start date': 'stg_start_date',
     'End date': 'stg_end_date',
     'Nights': 'stg_nights',
     'Guest': 'stg_guest_name',
+    'Adults': 'stg_adults',
+    'Children': 'stg_children',
+    'Infants': 'stg_infants',
     'Listing': 'stg_listing',
     'Details': 'stg_details',
     'Reference code': 'stg_reference_code',
@@ -66,6 +73,12 @@ COLUMNS = {
     'Airbnb remitted tax': 'stg_airbnb_remitted_tax',
     'Earnings year': 'stg_earning_year',
 }
+
+# Export columns that are recognised but never loaded. Contact holds guest
+# phone numbers: leave it out when downloading the export, because the raw
+# file is kept in blob storage; if it slips through, it is dropped here and
+# never reaches the database.
+IGNORED = {'Contact'}
 
 # Run every time, in this order
 ALWAYS = ("51_corrections.sql", "53_apply_ical_changes.sql",
@@ -102,11 +115,21 @@ def new_exports(db, names):
     return sorted(found, key=lambda f: (f[2], f[1]))
 
 
-def read_export(data):
-    """The file's bytes as text, with columns renamed to staging names. The
-    upcoming export lacks a few columns (e.g. 'Paid out'); those stay NULL."""
+def read_export(data, name):
+    """The file's bytes as text, with columns renamed to staging names.
+
+    Only columns in COLUMNS are kept; those in IGNORED are dropped. Any
+    other column stops the load, so a change in the export's format is
+    noticed and decided on, rather than guessed at (column names also go
+    into the INSERT, so only known ones may). A missing column is fine:
+    older exports and the upcoming export lack some, which stay NULL."""
     df = pd.read_csv(io.BytesIO(data), dtype=str, keep_default_na=False)
-    return df.rename(columns=COLUMNS)
+    unknown = [c for c in df.columns if c not in COLUMNS and c not in IGNORED]
+    if unknown:
+        raise ValueError(
+            f"{name}: unknown column(s) {unknown}. The export's format has changed: "
+            f"add each to COLUMNS (and the staging table) or to IGNORED in load_airbnb.py")
+    return df.drop(columns=[c for c in df.columns if c in IGNORED]).rename(columns=COLUMNS)
 
 
 def load_to_staging(db, frames):
@@ -201,7 +224,7 @@ def main():
             read = lambda name: container.download_blob(name).readall()
         new = new_exports(db, names)
         if new:
-            frames = [(name, kind, export_date, read_export(read(name)))
+            frames = [(name, kind, export_date, read_export(read(name), name))
                       for name, kind, export_date in new]
             load_to_staging(db, frames)
             run_sql_file(db, SQL_DIR / "50_transform.sql")
